@@ -1,1 +1,1 @@
-##DADR Splatting: Depth-Aware Differentiable Refractive Splatting
+## DADR Splatting: Depth-Aware Differentiable Refractive Splatting
