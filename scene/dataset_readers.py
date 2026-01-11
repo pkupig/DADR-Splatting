@@ -273,6 +273,7 @@ def readCamerasFromTransforms(path, transformsfile, white_background, extension=
             else:
                 # 如果没有外部 mask，尝试从 RGBA 图像提取
                 try:
+                    print(f"Info: No external mask found for it.")
                     rgba_image = image.convert("RGBA")
                     im_data = np.array(rgba_image)
                     if im_data.shape[2] == 4:
