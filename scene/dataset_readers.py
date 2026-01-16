@@ -320,11 +320,20 @@ def readNerfSyntheticInfo(path, white_background, eval, extension=".png"):
     ply_path = os.path.join(path, "points3d.ply")
     if not os.path.exists(ply_path):
         # Since this data set has no colmap data, we start with random points
-        num_pts = 100_000
+        num_pts = 500_000
         print(f"Generating random point cloud ({num_pts})...")
+        # 生成均匀分布在球面的点
+        phi = np.random.uniform(0, 2 * np.pi, num_pts)
+        costheta = np.random.uniform(-1, 1, num_pts)
+        theta = np.arccos(costheta)
         
+        radius = 12.1 # 硬编码背景半径
+        
+        x = radius * np.sin(theta) * np.cos(phi)
+        y = radius * np.sin(theta) * np.sin(phi)
+        z = radius * np.cos(theta)        
         # We create random points inside the bounds of the synthetic Blender scenes
-        xyz = np.random.random((num_pts, 3)) * 2.6 - 1.3
+        xyz = np.stack((x, y, z), axis=-1)
         shs = np.random.random((num_pts, 3)) / 255.0
         pcd = BasicPointCloud(points=xyz, colors=SH2RGB(shs), normals=np.zeros((num_pts, 3)))
 

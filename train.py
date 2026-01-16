@@ -73,37 +73,26 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         Ll1 = l1_loss(image, gt_image)
         loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim(image, gt_image))
 
-        # 1. 获取 Mask (确保你的 dataset_readers.py 正确加载了它)
+        # 1. 获取 Mask
         gt_mask = viewpoint_cam.gt_alpha_mask
         
-        # 确保 gt_mask 存在 (防止某些数据缺失)
         if gt_mask is not None:
-            
             # --- Constraint A: Alpha Loss ---
-            # 强制渲染出的 Alpha (rend_alpha) 与 GT Mask 一致。
-            # 这会直接杀死背景区域(Mask=0)中存在的“鬼影” (rend_alpha > 0)
             rend_alpha = render_pkg["rend_alpha"]
             loss_mask = l1_loss(rend_alpha, gt_mask)
             
-            # 给 mask loss 一个权重，比如 0.1 到 1.0 之间
             lambda_mask = 0.5 
             loss += lambda_mask * loss_mask
 
             # --- Constraint B: Background Depth Prior ---
-            # 在 Mask 为 0 (背景) 的区域，强制背景深度必须很远 (比如 > 10.0)
-            # 这能解决“背景高斯点缩在猴头表面”的问题
             if "render_bg_depth" in render_pkg:
                 bg_depth = render_pkg["render_bg_depth"]
-                
-                # 创建背景区域的 Mask (前景为0，背景为1)
                 bg_region = (1.0 - gt_mask)
                 
-                # 目标：背景深度应大于 10.0 (假设背景圆柱在 R=12 左右)
-                # 如果深度 < 10.0，产生惩罚
-                # 使用 relu: 只有 (10 - depth) > 0 时才有 loss
-                bg_dist_loss = torch.mean(torch.relu(10.0 - bg_depth) * bg_region)
+                # 目标：背景深度应大于 12.0 (配合硬投影的 12.1)
+                bg_dist_loss = torch.mean(torch.relu(12.0 - bg_depth) * bg_region)
                 
-                lambda_bg_dist = 1.0 # 强约束
+                lambda_bg_dist = 2.0 # 强约束
                 loss += lambda_bg_dist * bg_dist_loss
 
         if viewpoint_cam.glass_depth is not None and viewpoint_cam.glass_normal is not None:
@@ -113,41 +102,32 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             gt_normal = viewpoint_cam.glass_normal
             mask = viewpoint_cam.gt_alpha_mask.to(render_depth.device)
             
-            # 1. Depth Loss (L1)
-            # 只在玻璃区域计算，确保 Mask 形状一致
             masked_render_depth = render_depth * mask
             masked_gt_depth = gt_depth * mask
             depth_loss = l1_loss(masked_render_depth, masked_gt_depth)
             
-            # 2. Normal Loss (L1)
-            # 确保 GT 法线在 [-1, 1] 范围内
             masked_render_normal = render_normal * mask
             masked_gt_normal = gt_normal * mask
             normal_loss = l1_loss(masked_render_normal, masked_gt_normal)
             
-            # 组合 Total Loss
             total_loss = loss + \
                          opt.lambda_depth * depth_loss + \
                          opt.lambda_normal * normal_loss
         else:
-            # 如果 GT 几何数据不可用，退化到只使用 RGB Loss 
             total_loss = loss 
             depth_loss = torch.tensor(0.0, device="cuda")
             normal_loss = torch.tensor(0.0, device="cuda")
         
         if iteration % 500 == 0 and tb_writer is not None:
             try:
-                # 检查是否包含折射结果
                 if all(key in render_pkg for key in ['refracted_bg', 'render_bg_rgb', 'rend_alpha']):
                     metrics = compute_refraction_quality_metrics(
                         render_pkg['refracted_bg'],
                         render_pkg['render_bg_rgb'],
                         render_pkg['rend_alpha']
                     )
-                    
                     for name, value in metrics.items():
                         tb_writer.add_scalar(f'refraction_metrics/{name}', value, iteration)
-                    
                     if iteration % 2000 == 0 and viewpoint_cam.glass_depth is not None:
                         viz = create_refraction_visualization(
                             render_pkg['refracted_bg'],
@@ -155,7 +135,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                             render_pkg['rend_alpha'],
                             render_pkg['rend_normal']
                         )
-                        
                         viz_dir = os.path.join(dataset.model_path, "training_refraction_viz")
                         os.makedirs(viz_dir, exist_ok=True)
                         torchvision.utils.save_image(
@@ -166,6 +145,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 print(f"Refraction metrics computation failed: {e}")
 
         total_loss.backward()
+        
+        # [修改点 1] 原来的硬投影代码被移除，移到了 optimizer.step() 之后
+        # 这样可以防止优化器根据梯度再次把点推离球面
 
         iter_end.record()
 
@@ -192,7 +174,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             if iteration == opt.iterations:
                 progress_bar.close()
 
-            # Log and save
             if tb_writer is not None:
                 tb_writer.add_scalar('train_loss_patches/dist_loss', ema_dist_for_log, iteration)
                 tb_writer.add_scalar('train_loss_patches/normal_loss', ema_normal_for_log, iteration)
@@ -202,79 +183,52 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 print("\n[ITER {}] Saving Gaussians".format(iteration))
                 scene.save(iteration)
 
-
             # Densification
             if iteration < opt.densify_until_iter:
                 is_glass, is_bg = gaussians.separate_gaussians(radius=gaussians.glass_radius)
-
-                # 创建与所有高斯对应的可见性过滤器
                 all_visibility_filter = torch.zeros(len(gaussians.max_radii2D), dtype=torch.bool, device="cuda")
 
                 if is_glass.sum() > 0:
-                    # 只设置玻璃高斯的可见性（因为渲染只返回玻璃的可见性）
                     all_visibility_filter[is_glass] = visibility_filter
-                    
-                    # 只更新可见的玻璃高斯的 max_radii2D
                     visible_glass_mask = all_visibility_filter & is_glass
                     if visible_glass_mask.sum() > 0:
                         gaussians.max_radii2D[visible_glass_mask] = torch.max(
                             gaussians.max_radii2D[visible_glass_mask], 
                             radii[visibility_filter]
                         )
-                    
-                    # 更新 densification stats（只针对玻璃高斯）
                     gaussians.add_densification_stats(viewspace_point_tensor, all_visibility_filter)
                 else:
                     gaussians.max_radii2D[visibility_filter] = torch.max(gaussians.max_radii2D[visibility_filter], radii[visibility_filter])
                     gaussians.add_densification_stats(viewspace_point_tensor, visibility_filter)
+                
                 if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
                     size_threshold = 20 if iteration > opt.opacity_reset_interval else None
                     gaussians.densify_and_prune(opt.densify_grad_threshold, opt.opacity_cull, scene.cameras_extent, size_threshold)
                 
                 if iteration % opt.opacity_reset_interval == 0 or (dataset.white_background and iteration == opt.densify_from_iter):
                     gaussians.reset_opacity()
-            r'''
-            if iteration > opt.densify_from_iter and iteration % 100 == 0:
-                        with torch.no_grad():
-                            xyz = gaussians.get_xyz
-                           
-                            # 1. 定义猴头的安全区 (Inner Box) - 根据你的实际猴头大小调整
-                            # 这里稍微给大一点点，不要切到猴头表面
-                            in_monkey_box = (xyz[:, 0].abs() < 1.37) & \
-                                            (xyz[:, 1].abs() < 0.86) & \
-                                            (xyz[:, 2].abs() < 1) # Z轴通常长一点
-
-                            # 2. 定义背景的安全区 (Outer Cylinder)
-                            # 计算平面距离 (XY plane distance)
-                            dist_xy = torch.norm(xyz[:, :2], dim=1)
-                            # 假设背景圆柱至少在半径 2.0 以外
-                            in_background_zone = dist_xy > 1.8 
-
-                            # 3. 找出“非法入侵者”
-                            # 既不在猴头盒子里，也不在背景圆柱区的点，就是悬浮的伪影
-                            # valid_mask = True 表示保留，False 表示删除
-                            # 所以我们要删除的是: NOT in_monkey AND NOT in_background
-                            
-                            # 换句话说，我们只保留 (在猴头内 OR 在背景区) 的点
-                            keep_mask = in_monkey_box | in_background_zone
-                            
-                            # 执行删除 (prune_points 接受的是 prune_mask，即 True=删除)
-                            prune_mask = ~keep_mask
-                            
-                            # 只有当有东西需要删的时候才调用，节省开销
-                            if prune_mask.sum() > 0:
-                                gaussians.prune_points(prune_mask)
-                                print(f"[Iter {iteration}] Pruned {prune_mask.sum()} artifacts in Dead Zone.")
-            '''
 
             # Optimizer step
             if iteration < opt.iterations:
-                # ================= [新增] 梯度裁剪 =================
-                # 找出所有位置参数的梯度，如果模长超过 1.0 (或更小)，就截断它
-                # 这能有效防止折射计算产生偶尔的极端梯度把点踢飞
-                # torch.nn.utils.clip_grad_norm_(gaussians.get_xyz, max_norm=1.0)
                 gaussians.optimizer.step()
                 gaussians.optimizer.zero_grad(set_to_none = True)
+
+                # ================= [修改点 2: 硬投影逻辑移到这里] =================
+                # 在优化器更新完位置后，强行把背景点按回球面上
+                # 这样下一轮 render 的时候，背景就是绝对完美的球体，没有重影
+                with torch.no_grad():
+                    # 1. 识别背景点：距离中心 > 5.0 的点
+                    xyz = gaussians.get_xyz
+                    dist = torch.norm(xyz, dim=1, keepdim=True)
+                    bg_mask = (dist > 5.0).squeeze()
+                    
+                    if bg_mask.sum() > 0:
+                        # 2. 强行投影回硬编码半径 R=12.1
+                        target_radius = 12.1
+                        bg_xyz = gaussians._xyz[bg_mask]
+                        # 归一化并乘以半径
+                        gaussians._xyz[bg_mask] = (bg_xyz / torch.norm(bg_xyz, dim=1, keepdim=True)) * target_radius
+                # ================================================================
 
             if (iteration in checkpoint_iterations):
                 print("\n[ITER {}] Saving Checkpoint".format(iteration))
@@ -299,7 +253,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     if do_training and ((iteration < int(opt.iterations)) or not keep_alive):
                         break
                 except Exception as e:
-                    # raise e
                     network_gui.conn = None
 
 def prepare_output_and_logger(args):    
