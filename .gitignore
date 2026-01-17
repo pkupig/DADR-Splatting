@@ -12,7 +12,8 @@ data
 eval
 *.npz
 **/tmp
-dataset0
-dataset1
-dataset
-output
+/dataset0/
+/dataset1/
+/dataset/
+/output/
+/Refraction_Dataset/

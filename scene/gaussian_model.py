@@ -196,7 +196,7 @@ class GaussianModel:
         rots = torch.rand((fused_point_cloud.shape[0], 4), device="cuda")
 
         opacities = self.inverse_opacity_activation(0.1 * torch.ones((fused_point_cloud.shape[0], 1), dtype=torch.float, device="cuda"))
-        ior = 1.5 * torch.ones((fused_point_cloud.shape[0], 1), dtype=torch.float, device="cuda") * 1.45
+        ior = 1.2 * torch.ones((fused_point_cloud.shape[0], 1), dtype=torch.float, device="cuda") * 1.45
 
         self._xyz = nn.Parameter(fused_point_cloud.requires_grad_(True))
         self._features_dc = nn.Parameter(features[:,:,0:1].transpose(1, 2).contiguous().requires_grad_(True))
@@ -459,9 +459,9 @@ class GaussianModel:
         grads[grads.isnan()] = 0.0
 
         # ================= [新增] 背景强制分裂策略 =================
-        # 找出背景点 (假设背景在 R > 10.0)
+        # 找出背景点 (假设背景在 R > 4.0)
         dist = torch.norm(self.get_xyz, dim=1)
-        is_bg = dist > 10.0
+        is_bg = dist > 4.0
         
         # 找出"过大"的背景点
         # 这里的 0.02 * extent 是一个经验值，如果背景还是糊，就调小这个值 (比如 0.01)

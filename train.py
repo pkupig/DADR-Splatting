@@ -89,8 +89,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 bg_depth = render_pkg["render_bg_depth"]
                 bg_region = (1.0 - gt_mask)
                 
-                # 目标：背景深度应大于 12.0 (配合硬投影的 12.1)
-                bg_dist_loss = torch.mean(torch.relu(12.0 - bg_depth) * bg_region)
+                # 目标：背景深度应大于 4.9
+                bg_dist_loss = torch.mean(torch.relu(4.9 - bg_depth) * bg_region)
                 
                 lambda_bg_dist = 2.0 # 强约束
                 loss += lambda_bg_dist * bg_dist_loss
@@ -220,11 +220,11 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     # 1. 识别背景点：距离中心 > 5.0 的点
                     xyz = gaussians.get_xyz
                     dist = torch.norm(xyz, dim=1, keepdim=True)
-                    bg_mask = (dist > 5.0).squeeze()
+                    bg_mask = (dist > 4.0).squeeze()
                     
                     if bg_mask.sum() > 0:
-                        # 2. 强行投影回硬编码半径 R=12.1
-                        target_radius = 12.1
+                        # 2. 强行投影回硬编码半径 R=5.0
+                        target_radius = 5.0
                         bg_xyz = gaussians._xyz[bg_mask]
                         # 归一化并乘以半径
                         gaussians._xyz[bg_mask] = (bg_xyz / torch.norm(bg_xyz, dim=1, keepdim=True)) * target_radius

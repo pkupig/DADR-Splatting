@@ -319,25 +319,71 @@ def readNerfSyntheticInfo(path, white_background, eval, extension=".png"):
 
     ply_path = os.path.join(path, "points3d.ply")
     if not os.path.exists(ply_path):
-        # Since this data set has no colmap data, we start with random points
-        num_pts = 500_000
-        print(f"Generating random point cloud ({num_pts})...")
-        # 生成均匀分布在球面的点
-        phi = np.random.uniform(0, 2 * np.pi, num_pts)
-        costheta = np.random.uniform(-1, 1, num_pts)
-        theta = np.arccos(costheta)
+        print(f"Generating hybrid point cloud (Foreground + Background)...")
         
-        radius = 12.1 # 硬编码背景半径
+        # ================= Part A: 前景初始化 (猴头区域) =================
+        # 在中心生成一坨随机点，确保它们被识别为“玻璃”
+        num_fg = 100_000
+        # 在 R=1.0 的球体内随机生成
+        # 你的 glass_radius 默认大概是 1.365，所以 R=1.1 肯定会被算作前景
+        fg_phi = np.random.uniform(0, 2 * np.pi, num_fg)
+        fg_costheta = np.random.uniform(-1, 1, num_fg)
+        fg_u = np.random.uniform(0, 1, num_fg)
         
-        x = radius * np.sin(theta) * np.cos(phi)
-        y = radius * np.sin(theta) * np.sin(phi)
-        z = radius * np.cos(theta)        
-        # We create random points inside the bounds of the synthetic Blender scenes
-        xyz = np.stack((x, y, z), axis=-1)
-        shs = np.random.random((num_pts, 3)) / 255.0
-        pcd = BasicPointCloud(points=xyz, colors=SH2RGB(shs), normals=np.zeros((num_pts, 3)))
+        fg_theta = np.arccos(fg_costheta)
+        fg_r = 1.1 * np.cbrt(fg_u) # 1.1 保证在内部，cbrt 保证体积均匀分布
+        
+        fg_x = fg_r * np.sin(fg_theta) * np.cos(fg_phi)
+        fg_y = fg_r * np.sin(fg_theta) * np.sin(fg_phi)
+        fg_z = fg_r * np.cos(fg_theta)
+        
+        fg_xyz = np.stack((fg_x, fg_y, fg_z), axis=-1)
+        # 前景颜色给灰色/白色随机，作为初始化的 base
+        fg_rgb = np.random.random((num_fg, 3))
 
-        storePly(ply_path, xyz, SH2RGB(shs) * 255)
+        # ================= Part B: 背景初始化 (环境球区域) =================
+        # 在 R=5.0 的球面上生成
+        num_bg = 100_000 
+        bg_radius = 5.0 # 和 train.py 保持一致
+        
+        bg_phi = np.random.uniform(0, 2 * np.pi, num_bg)
+        bg_costheta = np.random.uniform(-1, 1, num_bg)
+        bg_theta = np.arccos(bg_costheta)
+        
+        bg_x = bg_radius * np.sin(bg_theta) * np.cos(bg_phi)
+        bg_y = bg_radius * np.sin(bg_theta) * np.sin(bg_phi)
+        bg_z = bg_radius * np.cos(bg_theta)        
+        bg_xyz = np.stack((bg_x, bg_y, bg_z), axis=-1)
+
+        # 采样背景图颜色
+        bg_image_path = os.path.join(path, "env_map.png")
+        if os.path.exists(bg_image_path):
+            print(f"Sampling initial background colors from {bg_image_path}")
+            bg_img = np.array(Image.open(bg_image_path))
+            H, W, _ = bg_img.shape
+            
+            u = (bg_phi / (2 * np.pi)) 
+            v = (bg_theta / np.pi) 
+            
+            px = np.clip((u * W).astype(np.int32), 0, W-1)
+            py = np.clip((v * H).astype(np.int32), 0, H-1)
+            
+            if bg_img.dtype == np.uint8:
+                bg_rgb = bg_img[py, px, :3] / 255.0
+            else:
+                bg_rgb = bg_img[py, px, :3]
+        else:
+            print("Warning: env_map.png not found, using random colors for background.")
+            bg_rgb = np.random.random((num_bg, 3))
+
+        # ================= Part C: 合并 =================
+        xyz = np.concatenate((fg_xyz, bg_xyz), axis=0)
+        rgb = np.concatenate((fg_rgb, bg_rgb), axis=0)
+        
+        # 创建点云
+        pcd = BasicPointCloud(points=xyz, colors=rgb, normals=np.zeros((num_fg + num_bg, 3)))
+        storePly(ply_path, xyz, rgb * 255)
+
     try:
         pcd = fetchPly(ply_path)
     except:
