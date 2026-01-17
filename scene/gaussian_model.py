@@ -53,9 +53,12 @@ class GaussianModel:
         self.denom = torch.empty(0)
         self.optimizer = None
         self.percent_dense = 0
-        self.glass_radius = 1.4
+        self.glass_radius = 1.365
         self.spatial_lr_scale = 0
         self.setup_functions()
+        self.box_min = torch.tensor([-1.36, -0.85, -0.99]).cuda()
+        self.box_max = torch.tensor([1.36,  0.85,  0.99]).cuda()
+
 
     def capture(self):
         return (
@@ -122,6 +125,26 @@ class GaussianModel:
     def get_covariance(self, scaling_modifier = 1):
         return self.covariance_activation(self.get_xyz, self.get_scaling, scaling_modifier, self._rotation)
 
+    r'''
+    def separate_gaussians0(self, radius=None): 
+        xyz = self.get_xyz
+        
+        # (x > min) & (x < max) & (y > min) ...
+        is_in_box = (xyz[:, 0] > self.box_min[0]) & (xyz[:, 0] < self.box_max[0]) & \
+                    (xyz[:, 1] > self.box_min[1]) & (xyz[:, 1] < self.box_max[1]) & \
+                    (xyz[:, 2] > self.box_min[2]) & (xyz[:, 2] < self.box_max[2])
+
+        is_glass = is_in_box
+        is_bg = ~is_in_box
+        
+        if is_glass.sum() == 0:
+                is_bg = torch.ones_like(is_bg, dtype=torch.bool)
+                is_glass = torch.zeros_like(is_glass, dtype=torch.bool)
+                
+        return is_glass, is_bg
+    
+        '''
+
     def separate_gaussians(self, radius = None):
         if radius is None:
             radius = self.glass_radius
@@ -136,7 +159,8 @@ class GaussianModel:
              is_glass = torch.zeros_like(is_glass, dtype=torch.bool)
              
         return is_glass, is_bg
-    
+
+
     def get_params_subset(self, mask):
         """
         创建一个仅包含被 mask 选中的高斯参数的临时对象 (用于双通道渲染)
@@ -433,6 +457,22 @@ class GaussianModel:
     def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size):
         grads = self.xyz_gradient_accum / self.denom
         grads[grads.isnan()] = 0.0
+
+        # ================= [新增] 背景强制分裂策略 =================
+        # 找出背景点 (假设背景在 R > 10.0)
+        dist = torch.norm(self.get_xyz, dim=1)
+        is_bg = dist > 10.0
+        
+        # 找出"过大"的背景点
+        # 这里的 0.02 * extent 是一个经验值，如果背景还是糊，就调小这个值 (比如 0.01)
+        # 这会迫使大的背景点不断分裂成小的，从而能拟合更清晰的纹理
+        scales = self.get_scaling.max(dim=1).values
+        is_too_big_bg = is_bg & (scales > 0.02 * extent)
+        
+        # 构造一个伪造的"大梯度"，欺骗 densify_and_split 让它分裂这些点
+        # 我们只修改那些"过大背景点"的梯度值，让它超过 max_grad 阈值
+        grads[is_too_big_bg] = max_grad * 1.5
+        # ========================================================
 
         self.densify_and_clone(grads, max_grad, extent)
         self.densify_and_split(grads, max_grad, extent)

@@ -273,6 +273,7 @@ def readCamerasFromTransforms(path, transformsfile, white_background, extension=
             else:
                 # 如果没有外部 mask，尝试从 RGBA 图像提取
                 try:
+                    print(f"Info: No external mask found for it.")
                     rgba_image = image.convert("RGBA")
                     im_data = np.array(rgba_image)
                     if im_data.shape[2] == 4:
@@ -307,8 +308,9 @@ def readCamerasFromTransforms(path, transformsfile, white_background, extension=
 def readNerfSyntheticInfo(path, white_background, eval, extension=".png"):
     print("Reading Training Transforms")
     train_cam_infos = readCamerasFromTransforms(path, "transforms_train.json", white_background, extension)
-    print("Reading Test Transforms")
-    test_cam_infos = readCamerasFromTransforms(path, "transforms_test.json", white_background, extension)
+    # print("Reading Test Transforms")
+    # test_cam_infos = readCamerasFromTransforms(path, "transforms_test.json", white_background, extension)
+    test_cam_infos = []
     
     if not eval:
         train_cam_infos.extend(test_cam_infos)

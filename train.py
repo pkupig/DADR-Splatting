@@ -73,6 +73,96 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         Ll1 = l1_loss(image, gt_image)
         loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim(image, gt_image))
 
+        # 利用 Mask (Alpha Constraint)
+        if viewpoint_cam.gt_alpha_mask is not None:
+            gt_mask = viewpoint_cam.gt_alpha_mask.cuda()
+            
+            #  Alpha Loss (严格约束)
+            rend_alpha = render_pkg["rend_alpha"]
+            alpha_loss = l1_loss(rend_alpha, gt_mask)
+            loss += opt.lambda_alpha * alpha_loss
+            
+            # 在背景区域强制零透明度
+            # 对于Mask为0的背景区域，渲染的alpha必须接近0
+            bg_mask = 1.0 - gt_mask  # 背景区域为1，前景为0
+            bg_alpha_penalty = torch.mean(rend_alpha * bg_mask)  # 背景区域应尽可能透明
+            loss += opt.lambda_alpha * 0.1 * bg_alpha_penalty  # 较小的权重
+            
+            # 在前景区强制高透明度
+            fg_mask = gt_mask  # 前景区域为1，背景为0
+            fg_alpha_target = 0.9  # 前景区透明度目标值（接近1但不完全是1，允许边缘柔和）
+            fg_alpha_loss = l1_loss(rend_alpha * fg_mask, fg_alpha_target * fg_mask)
+            loss += opt.lambda_alpha * 0.2 * fg_alpha_loss
+        
+        # 背景深度约束
+        if viewpoint_cam.bg_depth is not None and "render_bg_depth" in render_pkg:
+            gt_bg_depth = viewpoint_cam.bg_depth.cuda()
+            render_bg_depth = render_pkg["render_bg_depth"]
+            
+            # 确保形状一致
+            if gt_bg_depth.dim() == 3:
+                gt_bg_depth = gt_bg_depth.squeeze(0)  # (1,H,W) -> (H,W)
+            
+            if render_bg_depth.dim() == 3:
+                render_bg_depth = render_bg_depth.squeeze(0)
+            
+            # 只在前景区计算深度损失（背景区直接监督）
+            if viewpoint_cam.gt_alpha_mask is not None:
+                gt_mask = viewpoint_cam.gt_alpha_mask.cuda()
+                
+                # 背景区域的深度必须匹配gt_bg_depth
+                bg_region = (1.0 - gt_mask.squeeze(0))  # 背景区域
+                bg_region_mask = (bg_region > 0.5).float()
+                
+                if bg_region_mask.sum() > 0:
+                    # 计算背景深度L1损失
+                    bg_depth_loss = torch.sum(
+                        torch.abs(render_bg_depth - gt_bg_depth) * bg_region_mask
+                    ) / (bg_region_mask.sum() + 1e-8)
+                    '''
+                    # 背景深度必须大于某个阈值
+                    bg_depth_min_threshold = 9.0  # 根据场景调整
+                    bg_depth_penalty = torch.mean(
+                        torch.relu(bg_depth_min_threshold - render_bg_depth) * bg_region_mask
+                    )
+                    '''
+                    
+                    total_bg_depth_loss = bg_depth_loss # + 0.1 * bg_depth_penalty
+                    loss += opt.lambda_bg_depth * total_bg_depth_loss
+                    
+                    # 统计用于日志
+                    ema_bg_depth_for_log = 0.4 * total_bg_depth_loss.item() + 0.6 * ema_bg_depth_for_log
+                
+                # 前景深度应小于背景深度
+                fg_region = gt_mask.squeeze(0)  # 前景区域
+                fg_region_mask = (fg_region > 0.5).float()
+                
+                if fg_region_mask.sum() > 0 and "surf_depth" in render_pkg:
+                    render_fg_depth = render_pkg["surf_depth"].squeeze(0)
+                    
+                    # 在前景-背景边界区域检查深度关系
+                    # 使用形态学操作获取边界区域
+                    from scipy import ndimage
+                    import numpy as np
+                    
+                    fg_np = fg_region_mask.cpu().numpy()
+                    bg_np = bg_region_mask.cpu().numpy()
+                    
+                    # 计算边界区域（前景膨胀后与背景的交集）
+                    fg_dilated = ndimage.binary_dilation(fg_np, iterations=3)
+                    boundary_region = fg_dilated & bg_np
+                    
+                    if boundary_region.sum() > 0:
+                        boundary_mask = torch.from_numpy(boundary_region).float().cuda()
+                        
+                        # 在边界区域，背景深度应该大于前景深度
+                        depth_diff = render_fg_depth - render_bg_depth
+                        boundary_depth_penalty = torch.mean(
+                            torch.relu(depth_diff + 0.1) * boundary_mask  # 允许0.1的容差
+                        )
+                        
+                        loss += opt.lambda_bg_depth * 0.05 * boundary_depth_penalty
+
         if viewpoint_cam.glass_depth is not None and viewpoint_cam.glass_normal is not None:
             render_depth = render_pkg["surf_depth"]
             render_normal = render_pkg["rend_normal"]
@@ -200,9 +290,46 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 
                 if iteration % opt.opacity_reset_interval == 0 or (dataset.white_background and iteration == opt.densify_from_iter):
                     gaussians.reset_opacity()
+            r'''
+            if iteration > opt.densify_from_iter and iteration % 100 == 0:
+                        with torch.no_grad():
+                            xyz = gaussians.get_xyz
+                           
+                            # 1. 定义猴头的安全区 (Inner Box) - 根据你的实际猴头大小调整
+                            # 这里稍微给大一点点，不要切到猴头表面
+                            in_monkey_box = (xyz[:, 0].abs() < 1.37) & \
+                                            (xyz[:, 1].abs() < 0.86) & \
+                                            (xyz[:, 2].abs() < 1) # Z轴通常长一点
+
+                            # 2. 定义背景的安全区 (Outer Cylinder)
+                            # 计算平面距离 (XY plane distance)
+                            dist_xy = torch.norm(xyz[:, :2], dim=1)
+                            # 假设背景圆柱至少在半径 2.0 以外
+                            in_background_zone = dist_xy > 1.8 
+
+                            # 3. 找出“非法入侵者”
+                            # 既不在猴头盒子里，也不在背景圆柱区的点，就是悬浮的伪影
+                            # valid_mask = True 表示保留，False 表示删除
+                            # 所以我们要删除的是: NOT in_monkey AND NOT in_background
+                            
+                            # 换句话说，我们只保留 (在猴头内 OR 在背景区) 的点
+                            keep_mask = in_monkey_box | in_background_zone
+                            
+                            # 执行删除 (prune_points 接受的是 prune_mask，即 True=删除)
+                            prune_mask = ~keep_mask
+                            
+                            # 只有当有东西需要删的时候才调用，节省开销
+                            if prune_mask.sum() > 0:
+                                gaussians.prune_points(prune_mask)
+                                print(f"[Iter {iteration}] Pruned {prune_mask.sum()} artifacts in Dead Zone.")
+            '''
 
             # Optimizer step
             if iteration < opt.iterations:
+                # ================= [新增] 梯度裁剪 =================
+                # 找出所有位置参数的梯度，如果模长超过 1.0 (或更小)，就截断它
+                # 这能有效防止折射计算产生偶尔的极端梯度把点踢飞
+                # torch.nn.utils.clip_grad_norm_(gaussians.get_xyz, max_norm=1.0)
                 gaussians.optimizer.step()
                 gaussians.optimizer.zero_grad(set_to_none = True)
 

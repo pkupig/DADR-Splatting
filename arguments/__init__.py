@@ -84,6 +84,8 @@ class OptimizationParams(ParamGroup):
         self.lambda_dist = 0.0
         self.lambda_normal = 0.05
         self.lambda_depth = 0.1
+        self.lambda_alpha = 0.5  # Alpha Loss权重
+        self.lambda_bg_depth = 0.5  # 背景深度约束权重
         self.opacity_cull = 0.05
 
         self.densification_interval = 100
