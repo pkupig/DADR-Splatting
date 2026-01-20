@@ -1,8 +1,7 @@
 #####################################################################################
 # 
-# 
-# 
-# 
+# Refractive 3DGS - Modified train.py
+# Implements: Asymmetric Depth Loss & Scientific Pruning
 # 
 #####################################################################################
 
@@ -16,6 +15,7 @@ import sys
 from scene import Scene, GaussianModel
 from utils.general_utils import safe_state
 import uuid
+import numpy as np
 from tqdm import tqdm
 from utils.image_utils import psnr, render_net_image
 from argparse import ArgumentParser, Namespace
@@ -73,51 +73,70 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         Ll1 = l1_loss(image, gt_image)
         loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim(image, gt_image))
 
-        # 1. 获取 Mask
+        # ------------------------------------------------------------------
+        # [MODIFICATION 1] 改良的 Loss 计算逻辑：防止消失，梯度引导几何
+        # ------------------------------------------------------------------
         gt_mask = viewpoint_cam.gt_alpha_mask
         
         if gt_mask is not None:
-            # --- Constraint A: Alpha Loss ---
+            # --- Constraint A: 存在性约束 (Alpha Loss) ---
             rend_alpha = render_pkg["rend_alpha"]
-            loss_mask = l1_loss(rend_alpha, gt_mask)
             
-            lambda_mask = 0.5 
-            loss += lambda_mask * loss_mask
+            # 1. 内部 (Inside): 必须是实心 (Alpha=1)。
+            # 使用 (1-alpha)^2 给予重罚 (权重 20.0)，强迫猴头显形，绝不允许变透明。
+            loss_mask_inside = torch.mean((1.0 - rend_alpha[gt_mask == 1]) ** 2)
+            
+            # 2. 外部 (Outside): 应该是空心 (Alpha=0)。
+            # 权重较小 (1.0)，允许边缘有少量羽化。
+            loss_mask_outside = torch.mean(rend_alpha[gt_mask == 0] ** 2)
+            
+            loss += 20.0 * loss_mask_inside + 1.0 * loss_mask_outside
 
-            # --- Constraint B: Background Depth Prior ---
-            if "render_bg_depth" in render_pkg:
-                bg_depth = render_pkg["render_bg_depth"]
-                bg_region = (1.0 - gt_mask)
-                
-                # 目标：背景深度应大于 4.9
-                bg_dist_loss = torch.mean(torch.relu(4.9 - bg_depth) * bg_region)
-                
-                lambda_bg_dist = 2.0 # 强约束
-                loss += lambda_bg_dist * bg_dist_loss
+            # (原本的背景深度约束代码已简化融入 loss_mask_outside，若需要极强背景穿透可保留，但此处省略以防冲突)
 
-        if viewpoint_cam.glass_depth is not None and viewpoint_cam.glass_normal is not None:
+        # --- Constraint B: 几何约束 (Depth Loss) ---
+        depth_loss = torch.tensor(0.0, device="cuda")
+        normal_loss = torch.tensor(0.0, device="cuda")
+
+        if viewpoint_cam.glass_depth is not None:
             render_depth = render_pkg["surf_depth"]
-            render_normal = render_pkg["rend_normal"]
             gt_depth = viewpoint_cam.glass_depth
-            gt_normal = viewpoint_cam.glass_normal
+            
+            # 只计算 Mask 内部的深度差异
+            # 注意：mask 已经在 Constraint A 中使用过，这里再次确保它在 device 上
             mask = viewpoint_cam.gt_alpha_mask.to(render_depth.device)
             
-            masked_render_depth = render_depth * mask
-            masked_gt_depth = gt_depth * mask
-            depth_loss = l1_loss(masked_render_depth, masked_gt_depth)
+            # 计算差异 (Render - GT)
+            diff = (render_depth - gt_depth) * mask
             
-            masked_render_normal = render_normal * mask
-            masked_gt_normal = gt_normal * mask
-            normal_loss = l1_loss(masked_render_normal, masked_gt_normal)
+            # --- 不对称惩罚 (Asymmetric Loss) ---
+            # diff > 0 (Render > GT): 点在内部 (掉进去了)。这是我们要杀的“脏点”。给予 10倍 重罚！
+            # diff < 0 (Render < GT): 点在外部 (飘在前面)。这是“浮空噪点”。给予 1倍 惩罚，让它慢慢靠拢。
             
-            total_loss = loss + \
-                         opt.lambda_depth * depth_loss + \
-                         opt.lambda_normal * normal_loss
+            inside_error = torch.relu(diff)  # 只取正值部分
+            outside_error = torch.relu(-diff) # 只取负值部分
+            
+            # 组合 Loss
+            weighted_depth_loss = torch.mean(inside_error ** 2) * 10.0 + torch.mean(outside_error ** 2) * 1.0
+            
+            # 将 Depth Loss 加入总 Loss (总权重 2.0)
+            total_loss = loss + 2.0 * weighted_depth_loss
+            
+            # 记录用于日志显示
+            depth_loss = weighted_depth_loss 
+            
+            # (可选) 法线 Loss，暂时给 0 或小权重，初期以 Depth 为主
+            if viewpoint_cam.glass_normal is not None:
+                render_normal = render_pkg["rend_normal"]
+                gt_normal = viewpoint_cam.glass_normal
+                masked_render_normal = render_normal * mask
+                masked_gt_normal = gt_normal * mask
+                normal_loss = l1_loss(masked_render_normal, masked_gt_normal)
+                # total_loss += 0.1 * normal_loss # 可选开启
         else:
             total_loss = loss 
-            depth_loss = torch.tensor(0.0, device="cuda")
-            normal_loss = torch.tensor(0.0, device="cuda")
         
+        # Tensorboard Logging (Refraction Metrics)
         if iteration % 500 == 0 and tb_writer is not None:
             try:
                 if all(key in render_pkg for key in ['refracted_bg', 'render_bg_rgb', 'rend_alpha']):
@@ -142,19 +161,16 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                             os.path.join(viz_dir, f"refraction_viz_iter_{iteration:06d}.png")
                         )
             except Exception as e:
-                print(f"Refraction metrics computation failed: {e}")
+                pass # print(f"Refraction metrics computation failed: {e}")
 
         total_loss.backward()
         
-        # [修改点 1] 原来的硬投影代码被移除，移到了 optimizer.step() 之后
-        # 这样可以防止优化器根据梯度再次把点推离球面
-
         iter_end.record()
 
         with torch.no_grad():
             # Progress bar
             ema_loss_for_log = 0.4 * loss.item() + 0.6 * ema_loss_for_log
-            if viewpoint_cam.glass_depth is not None and viewpoint_cam.glass_normal is not None:
+            if viewpoint_cam.glass_depth is not None:
                 ema_dist_for_log = 0.4 * depth_loss.item() + 0.6 * ema_dist_for_log
                 ema_normal_for_log = 0.4 * normal_loss.item() + 0.6 * ema_normal_for_log
             else:
@@ -169,7 +185,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     "Points": f"{len(gaussians.get_xyz)}"
                 }
                 progress_bar.set_postfix(loss_dict)
-
                 progress_bar.update(10)
             if iteration == opt.iterations:
                 progress_bar.close()
@@ -185,6 +200,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
             # Densification
             if iteration < opt.densify_until_iter:
+                # 分离玻璃和背景
                 is_glass, is_bg = gaussians.separate_gaussians(radius=gaussians.glass_radius)
                 all_visibility_filter = torch.zeros(len(gaussians.max_radii2D), dtype=torch.bool, device="cuda")
 
@@ -203,8 +219,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 
                 if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
                     size_threshold = 20 if iteration > opt.opacity_reset_interval else None
-                    gaussians.densify_and_prune(opt.densify_grad_threshold, opt.opacity_cull, scene.cameras_extent, size_threshold)
-                
+                    gaussians.densify_and_prune(opt.densify_grad_threshold, 0.05, scene.cameras_extent, size_threshold, iteration, scene)
+
                 if iteration % opt.opacity_reset_interval == 0 or (dataset.white_background and iteration == opt.densify_from_iter):
                     gaussians.reset_opacity()
 
@@ -213,22 +229,79 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 gaussians.optimizer.step()
                 gaussians.optimizer.zero_grad(set_to_none = True)
 
-                # ================= [修改点 2: 硬投影逻辑移到这里] =================
-                # 在优化器更新完位置后，强行把背景点按回球面上
-                # 这样下一轮 render 的时候，背景就是绝对完美的球体，没有重影
+            # ------------------------------------------------------------------
+            # [MODIFICATION 2] 科学查杀逻辑：移除手动 Snap，实施严格的 Buffer Zone 查杀
+            # ------------------------------------------------------------------
+            if iteration > 3000 and iteration % 500 == 0 and viewpoint_cam.glass_depth is not None:
                 with torch.no_grad():
-                    # 1. 识别背景点：距离中心 > 5.0 的点
+                    # --- 1. 投影点到当前相机 (Projection) ---
+                    gt_depth = viewpoint_cam.glass_depth
+                    xyz_world = gaussians.get_xyz
+                    R = viewpoint_cam.world_view_transform[:3, :3].transpose(0, 1)
+                    T = viewpoint_cam.world_view_transform[3, :3]
+                    xyz_cam = xyz_world @ R + T
+                    
+                    focal_x = viewpoint_cam.image_width / (2 * np.tan(viewpoint_cam.FoVx / 2))
+                    focal_y = viewpoint_cam.image_height / (2 * np.tan(viewpoint_cam.FoVy / 2))
+                    u = (xyz_cam[:, 0] * focal_x / xyz_cam[:, 2]) + viewpoint_cam.image_width / 2.0
+                    v = (xyz_cam[:, 1] * focal_y / xyz_cam[:, 2]) + viewpoint_cam.image_height / 2.0
+                    
+                    h, w = viewpoint_cam.image_height, viewpoint_cam.image_width
+                    # 仅考虑投影在屏幕内且 Z > 0.1 的点
+                    valid_mask = (u >= 0) & (u < w) & (v >= 0) & (v < h) & (xyz_cam[:, 2] > 0.1)
+                    
+                    if valid_mask.sum() > 0:
+                        u_long = u[valid_mask].long().clamp(0, w-1)
+                        v_long = v[valid_mask].long().clamp(0, h-1)
+                        target_depth = gt_depth[0, v_long, u_long]
+                        current_depth = xyz_cam[valid_mask, 2]
+                        
+                        # diff = 当前深度 - 真值
+                        # 正值 = 在内部 (Deep inside)
+                        # 负值 = 在外部 (Floating outside)
+                        diff = current_depth - target_depth
+                        
+                        # --- 2. 定义查杀区 (Kill Zones) ---
+                        
+                        # A. 内部清理 (Hollowing):
+                        # 保护表面下 2cm 的区域 (Splat厚度)。
+                        # 只有当点比表面深 2cm 以上时，才认定为“内脏”，杀！
+                        is_internal_trash = diff > 0.02
+                        
+                        # B. 外部降噪 (Cleaning):
+                        # 保护表面上 5cm 的区域。
+                        # 如果点在表面外侧 5cm 以外，认定为“离散噪声”，杀！
+                        is_floating_noise = diff < -0.05
+                        
+                        # 合并查杀 Mask
+                        kill_mask_local = is_internal_trash | is_floating_noise
+                        
+                        # --- 3. 执行查杀 (Pruning) ---
+                        if kill_mask_local.sum() > 0:
+                            valid_indices = torch.nonzero(valid_mask).squeeze()
+                            if valid_indices.dim() == 0: valid_indices = valid_indices.unsqueeze(0)
+                            kill_indices_global = valid_indices[kill_mask_local]
+                            
+                            global_kill_mask = torch.zeros(gaussians.get_xyz.shape[0], dtype=torch.bool, device="cuda")
+                            global_kill_mask[kill_indices_global] = True
+                            gaussians.prune_points(global_kill_mask)
+                            
+                            # (可选) 打印查杀数量
+                            # print(f"Iter {iteration}: Scientifically Pruned {global_kill_mask.sum()} points.")
+
+                # 注意：这里已经彻底删除了原有的 "Snap" (gaussians._xyz = ...) 代码。
+                # 点的移动完全交给上面的 'weighted_depth_loss' 通过反向传播来完成。
+
+                # [原有的背景硬投影逻辑保留在这里，用于处理极远处的环境球，通常不影响前景]
+                with torch.no_grad():
                     xyz = gaussians.get_xyz
                     dist = torch.norm(xyz, dim=1, keepdim=True)
                     bg_mask = (dist > 4.0).squeeze()
-                    
                     if bg_mask.sum() > 0:
-                        # 2. 强行投影回硬编码半径 R=5.0
                         target_radius = 5.0
                         bg_xyz = gaussians._xyz[bg_mask]
-                        # 归一化并乘以半径
+                        # 简单的推到球面上
                         gaussians._xyz[bg_mask] = (bg_xyz / torch.norm(bg_xyz, dim=1, keepdim=True)) * target_radius
-                # ================================================================
 
             if (iteration in checkpoint_iterations):
                 print("\n[ITER {}] Saving Checkpoint".format(iteration))

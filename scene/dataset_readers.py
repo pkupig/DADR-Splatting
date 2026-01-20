@@ -262,6 +262,12 @@ def readCamerasFromTransforms(path, transformsfile, white_background, extension=
             gt_depth = read_exr_data(depth_path)
             gt_normal = read_exr_data(normal_path)
             gt_bg_depth = read_exr_data(bg_depth_path) 
+            gt_normal[1:, :, :] *= -1
+            # rot_mat = torch.from_numpy(c2w[:3, :3]).float()
+            # _, h, w = gt_normal.shape
+            # normal_flat = gt_normal.view(3, -1)
+            # normal_world = rot_mat @ normal_flat
+            # gt_normal = normal_world.view(3, h, w)
 
             mask_path = os.path.join(image_dir.parent, "masks", image_name + ".png")
 
@@ -319,41 +325,61 @@ def readNerfSyntheticInfo(path, white_background, eval, extension=".png"):
 
     ply_path = os.path.join(path, "points3d.ply")
     if not os.path.exists(ply_path):
-        print(f"Generating hybrid point cloud (Foreground + Background)...")
+        print("Reconstructing precision surface from glass_depth...")
+        all_fg_xyz = []
+        all_fg_rgb = []
         
-        # ================= Part A: 前景初始化 (猴头区域) =================
-        # 在中心生成一坨随机点，确保它们被识别为“玻璃”
-        num_fg = 100_000
-        # 在 R=1.0 的球体内随机生成
-        # 你的 glass_radius 默认大概是 1.365，所以 R=1.1 肯定会被算作前景
-        fg_phi = np.random.uniform(0, 2 * np.pi, num_fg)
-        fg_costheta = np.random.uniform(-1, 1, num_fg)
-        fg_u = np.random.uniform(0, 1, num_fg)
+        # 挑选 12 个视角（前、后、左、右、顶、底等）进行表面重建
+        sample_indices = np.linspace(0, len(train_cam_infos) - 1, 12, dtype=int)
         
-        fg_theta = np.arccos(fg_costheta)
-        fg_r = 1.1 * np.cbrt(fg_u) # 1.1 保证在内部，cbrt 保证体积均匀分布
-        
-        fg_x = fg_r * np.sin(fg_theta) * np.cos(fg_phi)
-        fg_y = fg_r * np.sin(fg_theta) * np.sin(fg_phi)
-        fg_z = fg_r * np.cos(fg_theta)
-        
-        fg_xyz = np.stack((fg_x, fg_y, fg_z), axis=-1)
-        # 前景颜色给灰色/白色随机，作为初始化的 base
-        fg_rgb = np.random.random((num_fg, 3))
+        for idx in sample_indices:
+            c_info = train_cam_infos[idx]
+            # depth 形状是 [H, W]，值是相机坐标系下的 Z
+            depth = c_info.glass_depth.cpu().numpy() 
+            img = c_info.image.permute(1, 2, 0).cpu().numpy()
+            
+            f_x = fov2focal(c_info.FovX, c_info.width)
+            f_y = fov2focal(c_info.FovY, c_info.height)
+            
+            # 过滤无效深度（假设 0 为背景）
+            mask = (depth > 0.1) & (depth < 10.0)
+            v, u = np.where(mask)
+            z = depth[mask]
+            
+            # 1. 像素坐标 -> 相机空间 XYZ
+            x_c = (u - c_info.width * 0.5) * z / f_x
+            y_c = (v - c_info.height * 0.5) * z / f_y
+            z_c = z
+            pts_cam = np.stack([x_c, y_c, z_c], axis=-1)
+            
+            # 2. 相机空间 -> 世界空间
+            # 根据 cameras.py: R 和 T 是 World-to-Camera
+            # P_world = R^T @ (P_cam - T)
+            R_inv = c_info.R.T
+            pts_world = (pts_cam - c_info.T) @ R_inv.T
+            
+            # 这里的采样步长根据你需要的点数调整，一般取 1/100
+            step = max(1, len(pts_world) // 5000)
+            all_fg_xyz.append(pts_world[::step])
+            all_fg_rgb.append(img[v[::step], u[::step]])
+
+        fg_xyz = np.concatenate(all_fg_xyz, axis=0)
+        fg_rgb = np.concatenate(all_fg_rgb, axis=0)
 
         # ================= Part B: 背景初始化 (环境球区域) =================
         # 在 R=5.0 的球面上生成
-        num_bg = 100_000 
-        bg_radius = 5.0 # 和 train.py 保持一致
-        
+        num_bg = 100000
         bg_phi = np.random.uniform(0, 2 * np.pi, num_bg)
-        bg_costheta = np.random.uniform(-1, 1, num_bg)
-        bg_theta = np.arccos(bg_costheta)
-        
-        bg_x = bg_radius * np.sin(bg_theta) * np.cos(bg_phi)
-        bg_y = bg_radius * np.sin(bg_theta) * np.sin(bg_phi)
-        bg_z = bg_radius * np.cos(bg_theta)        
-        bg_xyz = np.stack((bg_x, bg_y, bg_z), axis=-1)
+        bg_theta = np.random.uniform(0, np.pi, num_bg)
+
+        # 【核心修改】：把半径设大！比如 5.0 到 5.2 之间 (猴头半径才 1.0 左右)
+        # 这样背景点就变成了远处的“天球”，不会干扰近处的猴头结构
+        bg_r = 5.0 + (np.random.random(num_bg) - 0.5) * 0.2
+
+        bg_x = bg_r * np.sin(bg_theta) * np.cos(bg_phi)
+        bg_y = bg_r * np.sin(bg_theta) * np.sin(bg_phi)
+        bg_z = bg_r * np.cos(bg_theta)
+        bg_xyz = np.stack((bg_x, bg_y, bg_z), axis=1)
 
         # 采样背景图颜色
         bg_image_path = os.path.join(path, "env_map.png")
@@ -376,12 +402,11 @@ def readNerfSyntheticInfo(path, white_background, eval, extension=".png"):
             print("Warning: env_map.png not found, using random colors for background.")
             bg_rgb = np.random.random((num_bg, 3))
 
-        # ================= Part C: 合并 =================
+        # ============ Part C: 合并前景和背景点云 ============
         xyz = np.concatenate((fg_xyz, bg_xyz), axis=0)
         rgb = np.concatenate((fg_rgb, bg_rgb), axis=0)
-        
-        # 创建点云
-        pcd = BasicPointCloud(points=xyz, colors=rgb, normals=np.zeros((num_fg + num_bg, 3)))
+
+        pcd = BasicPointCloud(points=xyz, colors=rgb, normals=np.zeros((xyz.shape[0], 3)))
         storePly(ply_path, xyz, rgb * 255)
 
     try:

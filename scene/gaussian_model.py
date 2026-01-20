@@ -196,7 +196,7 @@ class GaussianModel:
         rots = torch.rand((fused_point_cloud.shape[0], 4), device="cuda")
 
         opacities = self.inverse_opacity_activation(0.1 * torch.ones((fused_point_cloud.shape[0], 1), dtype=torch.float, device="cuda"))
-        ior = 1.2 * torch.ones((fused_point_cloud.shape[0], 1), dtype=torch.float, device="cuda") * 1.45
+        ior = torch.ones((fused_point_cloud.shape[0], 1), dtype=torch.float, device="cuda") * 1.45
 
         self._xyz = nn.Parameter(fused_point_cloud.requires_grad_(True))
         self._features_dc = nn.Parameter(features[:,:,0:1].transpose(1, 2).contiguous().requires_grad_(True))
@@ -454,37 +454,91 @@ class GaussianModel:
         new_ior = self._ior[selected_pts_mask]
         self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_ior)
 
-    def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size):
+    def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size, iteration, scene=None):
         grads = self.xyz_gradient_accum / self.denom
         grads[grads.isnan()] = 0.0
 
-        # ================= [新增] 背景强制分裂策略 =================
-        # 找出背景点 (假设背景在 R > 4.0)
+        # ... (保留背景分裂逻辑) ...
         dist = torch.norm(self.get_xyz, dim=1)
-        is_bg = dist > 4.0
-        
-        # 找出"过大"的背景点
-        # 这里的 0.02 * extent 是一个经验值，如果背景还是糊，就调小这个值 (比如 0.01)
-        # 这会迫使大的背景点不断分裂成小的，从而能拟合更清晰的纹理
+        is_bg = dist > 10.0
         scales = self.get_scaling.max(dim=1).values
         is_too_big_bg = is_bg & (scales > 0.02 * extent)
-        
-        # 构造一个伪造的"大梯度"，欺骗 densify_and_split 让它分裂这些点
-        # 我们只修改那些"过大背景点"的梯度值，让它超过 max_grad 阈值
-        grads[is_too_big_bg] = max_grad * 1.5
-        # ========================================================
+        grads[is_too_big_bg] = max_grad * 1.5 
 
         self.densify_and_clone(grads, max_grad, extent)
         self.densify_and_split(grads, max_grad, extent)
 
         prune_mask = (self.get_opacity < min_opacity).squeeze()
+
         if max_screen_size:
             big_points_vs = self.max_radii2D > max_screen_size
             big_points_ws = self.get_scaling.max(dim=1).values > 0.1 * extent
             prune_mask = torch.logical_or(torch.logical_or(prune_mask, big_points_vs), big_points_ws)
-        self.prune_points(prune_mask)
 
+        # ================= [新增] 基于真值深度的精准点杀 =================
+        # 只有在传入了 scene 且训练了一段时间后才开启 (防止初期误杀)
+        r'''
+        if scene is not None and iteration > 1000 and iteration % 500 == 0:
+            
+            # 随机挑一个训练相机来做"CT扫描"
+            import random
+            cam = scene.getTrainCameras()[random.randint(0, len(scene.getTrainCameras())-1)]
+            
+            if cam.glass_depth is not None:
+                # 1. 投影所有点到该相机
+                xyz_world = self.get_xyz
+                view_matrix = cam.world_view_transform.transpose(0, 1) # [4, 4]
+                
+                # P_cam = [x, y, z, 1]
+                xyz_hom = torch.cat([xyz_world, torch.ones_like(xyz_world[:, :1])], dim=1)
+                xyz_cam = xyz_hom @ view_matrix
+                xyz_cam = xyz_cam[:, :3]
+                
+                # 2. 投影到屏幕
+                # z > 0.1 的点才有效
+                valid_z = xyz_cam[:, 2] > 0.1
+                
+                # 简单投影公式 (假设 FoV 对称)
+                focal_x = cam.image_width / (2 * np.tan(cam.FoVx / 2))
+                focal_y = cam.image_height / (2 * np.tan(cam.FoVy / 2))
+                
+                u = (xyz_cam[:, 0] * focal_x / xyz_cam[:, 2]) + cam.image_width / 2.0
+                v = (xyz_cam[:, 1] * focal_y / xyz_cam[:, 2]) + cam.image_height / 2.0
+                
+                # 3. 采样真值
+                h, w = cam.image_height, cam.image_width
+                in_screen = (u >= 0) & (u < w) & (v >= 0) & (v < h) & valid_z
+                
+                # 只处理屏幕内的点
+                indices = torch.where(in_screen)[0]
+                
+                if len(indices) > 0:
+                    u_idx = u[indices].long()
+                    v_idx = v[indices].long()
+                    
+                    gt_depth_val = cam.glass_depth[0, v_idx, u_idx].to(self.get_xyz.device)
+                    curr_depth_val = xyz_cam[indices, 2]
+                    
+                    # 4. 判断逻辑：
+                    # 如果 当前深度 > 真值深度 + 0.1 (说明点在表面后面，即内部)
+                    # 并且 当前深度 < 真值深度 + 1.5 (说明没到背面去，还在猴头体积内)
+                    # 并且 alpha < 0.8 (说明不是背面那个硬壳)
+                    # -> 判定为内部杂点，杀！
+                    
+                    depth_diff = curr_depth_val - gt_depth_val
+                    
+                    # 这里的 0.05 是容差，1.5 是猴头直径的大概范围
+                    is_inside_noise = (depth_diff > 0.05) & (depth_diff < 1.5)
+                    
+                    # 标记要删除的全局索引
+                    kill_indices = indices[is_inside_noise]
+                    
+                    # 更新 prune_mask
+                    prune_mask[kill_indices] = True
+'''
+        self.prune_points(prune_mask)
         torch.cuda.empty_cache()
+
 
     def add_densification_stats(self, viewspace_point_tensor, update_filter):
         self.xyz_gradient_accum[update_filter] += torch.norm(viewspace_point_tensor.grad[update_filter], dim=-1, keepdim=True)
