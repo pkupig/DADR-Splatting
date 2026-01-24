@@ -50,8 +50,8 @@ class SceneInfo(NamedTuple):
 
 def read_exr_data(path: str) -> torch.Tensor:
     """
-    1. 深度图：单通道
-    2. 法线图：三通道，通道名是 'X','Y','Z'
+    depth map: C=1
+    normal map: C=3 'X','Y','Z'
     """
     try:
         exr = OpenEXR.InputFile(path)
@@ -86,10 +86,10 @@ def read_exr_data(path: str) -> torch.Tensor:
                                torch.from_numpy(z_map)]).float()
         
         else:
-            raise ValueError(f"EXR通道异常: {channel_names} | 深度图需单通道 'Z'/'V'，法线图需 'X','Y','Z'")
+            raise ValueError(f"EXR channel mismatch: {channel_names} | Depth map need single channel 'Z'/'V'，Normal map need 3 channels 'X','Y','Z'")
     
     except Exception as e:
-        print(f"EXR读取失败: {e} | 请确认文件类型（深度图/法线图）")
+        print(f"Failed reading EXR file {e} | {path}")
         return torch.zeros((1, 512, 512), dtype=torch.float32)
 
 
@@ -277,7 +277,7 @@ def readCamerasFromTransforms(path, transformsfile, white_background, extension=
                 gt_mask = gt_mask[:, :, np.newaxis]  # (H, W, 1)
                 gt_alpha_mask = torch.from_numpy(gt_mask.astype(np.float32)).permute(2, 0, 1)  # (1, H, W)
             else:
-                # 如果没有外部 mask，尝试从 RGBA 图像提取
+                # try create mask from alpha channel
                 try:
                     print(f"Info: No external mask found for it.")
                     rgba_image = image.convert("RGBA")
@@ -286,7 +286,6 @@ def readCamerasFromTransforms(path, transformsfile, white_background, extension=
                         gt_mask = im_data[:, :, 3:4] / 255.0
                         gt_alpha_mask = torch.from_numpy(gt_mask.astype(np.float32)).permute(2, 0, 1)
                     else:
-                        # 创建默认 mask
                         h, w = image.size[1], image.size[0]
                         gt_alpha_mask = torch.ones((1, h, w), dtype=torch.float32)
                 except Exception as e:
@@ -329,36 +328,31 @@ def readNerfSyntheticInfo(path, white_background, eval, extension=".png"):
         all_fg_xyz = []
         all_fg_rgb = []
         
-        # 挑选 12 个视角（前、后、左、右、顶、底等）进行表面重建
+        # select 12 viewpoints for surface reconstruction
         sample_indices = np.linspace(0, len(train_cam_infos) - 1, 12, dtype=int)
         
         for idx in sample_indices:
             c_info = train_cam_infos[idx]
-            # depth 形状是 [H, W]，值是相机坐标系下的 Z
+            # [1, H, W], Z value in camera space
             depth = c_info.glass_depth.cpu().numpy() 
             img = c_info.image.permute(1, 2, 0).cpu().numpy()
             
             f_x = fov2focal(c_info.FovX, c_info.width)
             f_y = fov2focal(c_info.FovY, c_info.height)
             
-            # 过滤无效深度（假设 0 为背景）
+            # filter out invalid depth
             mask = (depth > 0.1) & (depth < 10.0)
             v, u = np.where(mask)
             z = depth[mask]
             
-            # 1. 像素坐标 -> 相机空间 XYZ
             x_c = (u - c_info.width * 0.5) * z / f_x
             y_c = (v - c_info.height * 0.5) * z / f_y
             z_c = z
             pts_cam = np.stack([x_c, y_c, z_c], axis=-1)
             
-            # 2. 相机空间 -> 世界空间
-            # 根据 cameras.py: R 和 T 是 World-to-Camera
-            # P_world = R^T @ (P_cam - T)
             R_inv = c_info.R.T
             pts_world = (pts_cam - c_info.T) @ R_inv.T
             
-            # 这里的采样步长根据你需要的点数调整，一般取 1/100
             step = max(1, len(pts_world) // 5000)
             all_fg_xyz.append(pts_world[::step])
             all_fg_rgb.append(img[v[::step], u[::step]])
@@ -366,14 +360,11 @@ def readNerfSyntheticInfo(path, white_background, eval, extension=".png"):
         fg_xyz = np.concatenate(all_fg_xyz, axis=0)
         fg_rgb = np.concatenate(all_fg_rgb, axis=0)
 
-        # ================= Part B: 背景初始化 (环境球区域) =================
-        # 在 R=5.0 的球面上生成
+        # uniform background
         num_bg = 100000
         bg_phi = np.random.uniform(0, 2 * np.pi, num_bg)
         bg_theta = np.random.uniform(0, np.pi, num_bg)
 
-        # 【核心修改】：把半径设大！比如 5.0 到 5.2 之间 (猴头半径才 1.0 左右)
-        # 这样背景点就变成了远处的“天球”，不会干扰近处的猴头结构
         bg_r = 5.0 + (np.random.random(num_bg) - 0.5) * 0.2
 
         bg_x = bg_r * np.sin(bg_theta) * np.cos(bg_phi)
@@ -381,7 +372,6 @@ def readNerfSyntheticInfo(path, white_background, eval, extension=".png"):
         bg_z = bg_r * np.cos(bg_theta)
         bg_xyz = np.stack((bg_x, bg_y, bg_z), axis=1)
 
-        # 采样背景图颜色
         bg_image_path = os.path.join(path, "env_map.png")
         if os.path.exists(bg_image_path):
             print(f"Sampling initial background colors from {bg_image_path}")
@@ -402,7 +392,6 @@ def readNerfSyntheticInfo(path, white_background, eval, extension=".png"):
             print("Warning: env_map.png not found, using random colors for background.")
             bg_rgb = np.random.random((num_bg, 3))
 
-        # ============ Part C: 合并前景和背景点云 ============
         xyz = np.concatenate((fg_xyz, bg_xyz), axis=0)
         rgb = np.concatenate((fg_rgb, bg_rgb), axis=0)
 

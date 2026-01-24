@@ -74,33 +74,26 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         Ll1 = l1_loss(image, gt_image)
         loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim(image, gt_image))
 
-        # 1. 获取 Mask
         gt_mask = viewpoint_cam.gt_alpha_mask
         
         if gt_mask is not None:
-            # --- Constraint A: Alpha Loss ---
+            # alpha loss
             rend_alpha = render_pkg["rend_alpha"]
             loss_mask = l1_loss(rend_alpha, gt_mask)
             
             lambda_mask = 0.5 
             loss += lambda_mask * loss_mask
 
-            # --- Constraint B: 强力穿透约束 (掏空内部) ---
-            # 只要数据集提供了背景深度真值 (bg_depth)，就强迫渲染出的背景深度等于真值。
-            # 只有当猴头内部是空心时，光线才能穿透并打到远处的背景上。
-            # 如果内部有实心点，pred_bg_depth 会变小，产生巨大 Loss，从而逼迫内部点消失。
+            # depth loss
             
             if "render_bg_depth" in render_pkg and hasattr(viewpoint_cam, "bg_depth") and viewpoint_cam.bg_depth is not None:
                 pred_bg_depth = render_pkg["render_bg_depth"]
                 gt_bg_depth = viewpoint_cam.bg_depth
                 
-                # 强迫预测深度 = 背景墙的真值深度
                 bg_depth_loss = l1_loss(pred_bg_depth, gt_bg_depth)
                 
-                # 给予极高的权重 (10.0)，强迫执行掏空
                 # loss += 10.0 * bg_depth_loss
 
-            # (兜底逻辑：如果没有真值，才用原来的弱约束)
             elif "render_bg_depth" in render_pkg:
                 bg_depth = render_pkg["render_bg_depth"]
                 bg_region = (1.0 - gt_mask)
@@ -122,7 +115,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             masked_gt_normal = gt_normal * mask
             normal_loss = l1_loss(masked_render_normal, masked_gt_normal)
             
-            # total_loss = loss + opt.lambda_depth * depth_loss + opt.lambda_normal * normal_loss
             total_loss = loss + 1.0 * depth_loss # + 0.0 * normal_loss
         else:
             total_loss = loss 
@@ -156,9 +148,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 print(f"Refraction metrics computation failed: {e}")
 
         total_loss.backward()
-        
-        # [修改点 1] 原来的硬投影代码被移除，移到了 optimizer.step() 之后
-        # 这样可以防止优化器根据梯度再次把点推离球面
 
         iter_end.record()
 
@@ -225,18 +214,14 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 gaussians.optimizer.step()
                 gaussians.optimizer.zero_grad(set_to_none = True)
 
-# ================= [完整修改: 深杀浅吸策略] =================
-            # 每 500 次迭代执行一次大清洗
             if iteration % 500 == 0 and viewpoint_cam.glass_depth is not None:
                 with torch.no_grad():
-                    # 1. 准备投影数据
                     gt_depth = viewpoint_cam.glass_depth
                     xyz_world = gaussians.get_xyz
                     R = viewpoint_cam.world_view_transform[:3, :3].transpose(0, 1)
                     T = viewpoint_cam.world_view_transform[3, :3]
                     xyz_cam = xyz_world @ R + T
                     
-                    # 2. 投影到屏幕
                     focal_x = viewpoint_cam.image_width / (2 * np.tan(viewpoint_cam.FoVx / 2))
                     focal_y = viewpoint_cam.image_height / (2 * np.tan(viewpoint_cam.FoVy / 2))
                     
@@ -247,41 +232,19 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     valid_mask = (u >= 0) & (u < w) & (v >= 0) & (v < h) & (xyz_cam[:, 2] > 0.1)
                     
                     if valid_mask.sum() > 0:
-                        # 3. 获取真值与当前深度
                         u_long = u[valid_mask].long().clamp(0, w-1)
                         v_long = v[valid_mask].long().clamp(0, h-1)
                         target_depth = gt_depth[0, v_long, u_long]
                         current_depth = xyz_cam[valid_mask, 2]
                         
-                        # diff > 0 代表点在表面内部 (Inside)
                         diff = current_depth - target_depth
                         
-                        # ================= [修正：双向吸附] =================
-                        
-                        # 使用绝对值 (abs) 来判定距离
                         abs_diff = diff.abs()
 
-                        # 1. 保护区 (0 ~ 5mm)
-                        # 无论是里面还是外面，只要贴得紧，就不动
-                        # (这一步隐式包含在下面的逻辑里：只选 > 0.005 的)
-
-                        # 2. 吸附区 (5mm ~ 5cm)
-                        # 无论是在里面(diff>0) 还是在外面(diff<0)，只要在这个距离内，都吸！
-                        # [改动点]: diff > 0.005  --->  abs_diff > 0.005
+                        # snap all guassians near to gt background
                         snap_mask_local = (abs_diff > 0.05) & (abs_diff < 0.2)
                         
-                        # 3. 处决区 (> 5cm)
-                        # 无论太深还是太飘，太远的垃圾直接杀
-                        # [改动点]: diff >= 0.05  --->  abs_diff >= 0.05
-                        kill_mask_local = (abs_diff >= 0.2) & (abs_diff < 1.0)
-                        
-                        
-                        # --- 执行 A: 双向吸附 ---
                         if snap_mask_local.sum() > 0:
-                            # 核心公式：Correction Ratio
-                            # Target = Current * Ratio  ==>  Ratio = Target / Current
-                            # 这个公式本身是数学通用的，无论 Current 比 Target 大还是小，
-                            # 它都能算出正确的缩放比例，把点拉回 Target 位置。
                             correction_ratio = target_depth[snap_mask_local] / current_depth[snap_mask_local]
                             
                             valid_indices = torch.nonzero(valid_mask).squeeze()
@@ -293,8 +256,10 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                             xyz_world_fixed = (xyz_cam_subset - T) @ R_inv
                             
                             gaussians._xyz[target_indices] = xyz_world_fixed
-
-                        # --- 执行 B: 双向处决 ---
+                            
+                        # kill all too far ones
+                        kill_mask_local = (abs_diff >= 0.2) & (abs_diff < 1.0)
+                        
                         if kill_mask_local.sum() > 0:
                             valid_indices = torch.nonzero(valid_mask).squeeze()
                             if valid_indices.dim() == 0: valid_indices = valid_indices.unsqueeze(0)
@@ -306,7 +271,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                             
                             gaussians.prune_points(global_kill_mask)
 
-                # [原有的背景硬投影逻辑保留在这里]
+                # force project
                 with torch.no_grad():
                     xyz = gaussians.get_xyz
                     dist = torch.norm(xyz, dim=1, keepdim=True)

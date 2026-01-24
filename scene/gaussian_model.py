@@ -491,51 +491,6 @@ class GaussianModel:
                 
                 # P_cam = [x, y, z, 1]
                 xyz_hom = torch.cat([xyz_world, torch.ones_like(xyz_world[:, :1])], dim=1)
-                xyz_cam = xyz_hom @ view_matrix
-                xyz_cam = xyz_cam[:, :3]
-                
-                # 2. 投影到屏幕
-                # z > 0.1 的点才有效
-                valid_z = xyz_cam[:, 2] > 0.1
-                
-                # 简单投影公式 (假设 FoV 对称)
-                focal_x = cam.image_width / (2 * np.tan(cam.FoVx / 2))
-                focal_y = cam.image_height / (2 * np.tan(cam.FoVy / 2))
-                
-                u = (xyz_cam[:, 0] * focal_x / xyz_cam[:, 2]) + cam.image_width / 2.0
-                v = (xyz_cam[:, 1] * focal_y / xyz_cam[:, 2]) + cam.image_height / 2.0
-                
-                # 3. 采样真值
-                h, w = cam.image_height, cam.image_width
-                in_screen = (u >= 0) & (u < w) & (v >= 0) & (v < h) & valid_z
-                
-                # 只处理屏幕内的点
-                indices = torch.where(in_screen)[0]
-                
-                if len(indices) > 0:
-                    u_idx = u[indices].long()
-                    v_idx = v[indices].long()
-                    
-                    gt_depth_val = cam.glass_depth[0, v_idx, u_idx].to(self.get_xyz.device)
-                    curr_depth_val = xyz_cam[indices, 2]
-                    
-                    # 4. 判断逻辑：
-                    # 如果 当前深度 > 真值深度 + 0.1 (说明点在表面后面，即内部)
-                    # 并且 当前深度 < 真值深度 + 1.5 (说明没到背面去，还在猴头体积内)
-                    # 并且 alpha < 0.8 (说明不是背面那个硬壳)
-                    # -> 判定为内部杂点，杀！
-                    
-                    depth_diff = curr_depth_val - gt_depth_val
-                    
-                    # 这里的 0.05 是容差，1.5 是猴头直径的大概范围
-                    is_inside_noise = (depth_diff > 0.05) & (depth_diff < 1.5)
-                    
-                    # 标记要删除的全局索引
-                    kill_indices = indices[is_inside_noise]
-                    
-                    # 更新 prune_mask
-                    prune_mask[kill_indices] = True
-'''
         self.prune_points(prune_mask)
         torch.cuda.empty_cache()
 
