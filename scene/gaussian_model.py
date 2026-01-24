@@ -125,26 +125,6 @@ class GaussianModel:
     def get_covariance(self, scaling_modifier = 1):
         return self.covariance_activation(self.get_xyz, self.get_scaling, scaling_modifier, self._rotation)
 
-    r'''
-    def separate_gaussians0(self, radius=None): 
-        xyz = self.get_xyz
-        
-        # (x > min) & (x < max) & (y > min) ...
-        is_in_box = (xyz[:, 0] > self.box_min[0]) & (xyz[:, 0] < self.box_max[0]) & \
-                    (xyz[:, 1] > self.box_min[1]) & (xyz[:, 1] < self.box_max[1]) & \
-                    (xyz[:, 2] > self.box_min[2]) & (xyz[:, 2] < self.box_max[2])
-
-        is_glass = is_in_box
-        is_bg = ~is_in_box
-        
-        if is_glass.sum() == 0:
-                is_bg = torch.ones_like(is_bg, dtype=torch.bool)
-                is_glass = torch.zeros_like(is_glass, dtype=torch.bool)
-                
-        return is_glass, is_bg
-    
-        '''
-
     def separate_gaussians(self, radius = None):
         if radius is None:
             radius = self.glass_radius
@@ -162,9 +142,6 @@ class GaussianModel:
 
 
     def get_params_subset(self, mask):
-        """
-        创建一个仅包含被 mask 选中的高斯参数的临时对象 (用于双通道渲染)
-        """
         class SubsetParams:
             def __init__(self, model, mask):
                 self.get_xyz = model.get_xyz[mask]
@@ -458,7 +435,6 @@ class GaussianModel:
         grads = self.xyz_gradient_accum / self.denom
         grads[grads.isnan()] = 0.0
 
-        # ... (保留背景分裂逻辑) ...
         dist = torch.norm(self.get_xyz, dim=1)
         is_bg = dist > 10.0
         scales = self.get_scaling.max(dim=1).values
@@ -475,22 +451,6 @@ class GaussianModel:
             big_points_ws = self.get_scaling.max(dim=1).values > 0.1 * extent
             prune_mask = torch.logical_or(torch.logical_or(prune_mask, big_points_vs), big_points_ws)
 
-        # ================= [新增] 基于真值深度的精准点杀 =================
-        # 只有在传入了 scene 且训练了一段时间后才开启 (防止初期误杀)
-        r'''
-        if scene is not None and iteration > 1000 and iteration % 500 == 0:
-            
-            # 随机挑一个训练相机来做"CT扫描"
-            import random
-            cam = scene.getTrainCameras()[random.randint(0, len(scene.getTrainCameras())-1)]
-            
-            if cam.glass_depth is not None:
-                # 1. 投影所有点到该相机
-                xyz_world = self.get_xyz
-                view_matrix = cam.world_view_transform.transpose(0, 1) # [4, 4]
-                
-                # P_cam = [x, y, z, 1]
-                xyz_hom = torch.cat([xyz_world, torch.ones_like(xyz_world[:, :1])], dim=1)
         self.prune_points(prune_mask)
         torch.cuda.empty_cache()
 
